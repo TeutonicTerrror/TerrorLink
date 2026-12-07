@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TerrorLink
+Comment=Private ephemeral group chat over a Cloudflare Tunnel
+Exec=terrorlink
+Icon=terrorlink
+Categories=Network;Chat;
+Terminal=false
+StartupWMClass=io.github.TeutonicTerrror.TerrorLink

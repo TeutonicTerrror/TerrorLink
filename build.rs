@@ -3,25 +3,38 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=assets/logos/default/Logo.svg");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    println!("cargo:rerun-if-changed=Cargo.toml");
+    let svg = std::fs::read("assets/logos/default/Logo.svg").expect("Logo.svg is missing");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
     if std::env::var("PROFILE").as_deref() == Ok("release") {
-        if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+        let profile_dir = out_dir
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+            .and_then(|dir| dir.parent());
+        if let Some(profile_dir) = profile_dir {
             let manifest = format!(
-                "version: {}
-",
+                "version: {}\n",
                 std::env::var("CARGO_PKG_VERSION").expect("version")
             );
             std::fs::write(profile_dir.join("version.yml"), manifest).expect("write version.yml");
+            if target_os == "linux" {
+                std::fs::write(profile_dir.join("terrorlink.png"), render_png(&svg, 256))
+                    .expect("write terrorlink.png");
+            }
         }
     }
+
+    if target_os != "windows" {
+        return;
+    }
+
     let ico_path = out_dir.join("terrorlink.ico");
-    let svg = std::fs::read("assets/logos/default/Logo.svg").expect("Logo.svg is missing");
     let ico = build_ico(&svg, &[16, 20, 24, 32, 40, 48, 64, 256]);
     std::fs::write(&ico_path, ico).expect("write icon");
 
-    #[cfg(windows)]
     {
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon_with_id(ico_path.to_str().expect("utf-8 path"), "1");

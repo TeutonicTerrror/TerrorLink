@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: libc
+        versions: [">=0.2.190"]
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
@@ -12,5 +15,4 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # The ref is the Rust toolchain channel (stable), not a version to bump.
       - dependency-name: dtolnay/rust-toolchain

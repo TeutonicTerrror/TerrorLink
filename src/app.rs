@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use gpui::{
     actions, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, Animation,
-    AnimationExt, AnyElement, App, ClickEvent, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, Image, ImageFormat, KeyBinding, ObjectFit, PathPromptOptions,
-    ScrollHandle, SharedString, Task, Window,
+    AnimationExt, AnyElement, App, ClickEvent, Context, CursorStyle, Div, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, Image, ImageFormat, KeyBinding, ObjectFit,
+    PathPromptOptions, ResizeEdge, ScrollHandle, SharedString, Task, Window,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -16,7 +16,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::client;
 use crate::config::{self, Config};
 use crate::events::{ClientEvent, ConnStatus, HostEvent};
-use crate::platform::{self, KeyEvent, KeyHook, TrayAction};
+use crate::platform::{self, Hotkey, KeyEvent, KeyHook, TrayAction};
 use crate::protocol::{
     self, Attachment, ClientCommand, HostSettings, Message, ReplyRef, ServerEvent,
     MAX_ATTACHMENT_BYTES, MAX_HISTORY, MAX_USERNAME_LEN,
@@ -112,6 +112,9 @@ pub struct TerrorLinkApp {
     host_tx: UnboundedSender<HostEvent>,
     client_tx: UnboundedSender<ClientCommand>,
     key_hook: Option<KeyHook>,
+    portal_task: Option<tokio::task::JoinHandle<()>>,
+    enabling_keyboard: bool,
+    pending_focus: Option<u32>,
     tray: Option<platform::Tray>,
     status: ConnStatus,
     connected_to: String,
@@ -165,6 +168,23 @@ impl TerrorLinkApp {
         let client_tx = client::spawn(&runtime, client_event_tx);
         let (key_tx, key_rx) = mpsc::unbounded_channel();
         let key_hook = platform::start_key_hook(key_tx);
+        let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel();
+        if key_hook.is_some() {
+            platform::release_portal_shortcuts(&runtime);
+        }
+        let portal_task = if key_hook.is_none() {
+            platform::start_shortcut_portal(
+                &runtime,
+                Hotkey::ALL
+                    .into_iter()
+                    .map(|hotkey| (hotkey, binding_for(&config, hotkey).to_string()))
+                    .collect(),
+                hotkey_tx,
+            )
+        } else {
+            None
+        };
+        platform::init_window_manager(&runtime);
         let (tray_tx, tray_rx) = mpsc::unbounded_channel();
         platform::listen_for_second_launch(&runtime, tray_tx.clone());
         let tray =
@@ -266,6 +286,7 @@ impl TerrorLinkApp {
             Self::listen(window, cx, client_rx, Self::on_client_event),
             Self::listen(window, cx, host_rx, Self::on_host_event),
             Self::listen(window, cx, key_rx, Self::on_key_event),
+            Self::listen(window, cx, hotkey_rx, Self::on_portal_hotkey),
             Self::listen(window, cx, tray_rx, Self::on_tray),
         ];
 
@@ -280,19 +301,19 @@ impl TerrorLinkApp {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
-                let foreground = platform::is_foreground(hwnd);
-                if foreground == was_foreground {
-                    continue;
-                }
                 let applied = this.update_in(cx, |app, window, cx| {
-                    if !foreground {
-                        window.focus(&app.focus);
-                    } else if app.visible {
-                        app.set_unread(0);
+                    let foreground = platform::is_foreground(hwnd, window);
+                    if foreground != was_foreground {
+                        if !foreground {
+                            window.focus(&app.focus);
+                        } else if app.visible {
+                            app.set_unread(0);
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
+                    foreground
                 });
-                if applied.is_ok() {
+                if let Ok(foreground) = applied {
                     was_foreground = foreground;
                 }
             }
@@ -334,6 +355,9 @@ impl TerrorLinkApp {
             host_tx,
             client_tx,
             key_hook,
+            portal_task,
+            enabling_keyboard: false,
+            pending_focus: None,
             tray,
             status: ConnStatus::Offline,
             connected_to: String::new(),
@@ -375,7 +399,10 @@ impl TerrorLinkApp {
             _tasks: tasks,
         };
         if app.key_hook.is_none() {
-            app.push_log("[warn] global hotkeys unavailable (keyboard hook failed)");
+            app.push_log("[warn] full global hotkeys need keyboard access");
+            if platform::CAN_ENABLE_KEYBOARD_ACCESS {
+                app.push_toast("Turn on global hotkeys in Settings", cx);
+            }
         }
         if app.tray.is_none() {
             app.push_log("[warn] system tray unavailable");
@@ -471,6 +498,38 @@ impl TerrorLinkApp {
         }
     }
 
+    fn enable_keyboard_access(&mut self, cx: &mut Context<Self>) {
+        if self.enabling_keyboard {
+            return;
+        }
+        self.enabling_keyboard = true;
+        cx.notify();
+        let request = self
+            .runtime
+            .spawn_blocking(|| platform::enable_keyboard_access().then(platform::retry_key_hook));
+        cx.spawn(async move |this, cx| {
+            let hook = request.await.ok().flatten().flatten();
+            this.update(cx, |app, cx| {
+                app.enabling_keyboard = false;
+                match hook {
+                    Some(hook) => {
+                        if let Some(task) = app.portal_task.take() {
+                            task.abort();
+                        }
+                        platform::release_portal_shortcuts(&app.runtime);
+                        app.key_hook = Some(hook);
+                        app.push_log("[hotkeys] keyboard access enabled");
+                        app.push_toast("Global hotkeys are on", cx);
+                    }
+                    None => app.push_toast("Global hotkeys were not turned on", cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn push_toast(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.toast_seq += 1;
         let id = self.toast_seq;
@@ -556,6 +615,7 @@ impl TerrorLinkApp {
 
     fn copy_text(&mut self, text: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_string()));
+        platform::copy_to_system_clipboard(&self.runtime, text);
         self.push_toast("Copied to clipboard", cx);
     }
 
@@ -593,7 +653,7 @@ impl TerrorLinkApp {
             return;
         }
         self.visible = false;
-        platform::hide_window(self.hwnd);
+        platform::minimize_to_tray(self.hwnd, window);
         if let Some(tray) = &self.tray {
             tray.set_window_visible(false);
         }
@@ -606,7 +666,7 @@ impl TerrorLinkApp {
         if let Some(tray) = &self.tray {
             tray.set_window_visible(true);
         }
-        window.activate_window();
+        platform::activate_window(window);
         cx.notify();
     }
 
@@ -725,11 +785,11 @@ impl TerrorLinkApp {
             ClientEvent::Local(text) => {
                 self.push_local(text);
             }
-            ClientEvent::Server(event) => self.apply_server_event(*event, cx),
+            ClientEvent::Server(event) => self.apply_server_event(*event, window, cx),
         }
     }
 
-    fn apply_server_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) {
+    fn apply_server_event(&mut self, event: ServerEvent, window: &Window, cx: &mut Context<Self>) {
         match event {
             ServerEvent::ServerVersion { .. } => {}
             ServerEvent::History { data } => {
@@ -745,7 +805,7 @@ impl TerrorLinkApp {
                     platform::play_mention_sound();
                 }
                 let theirs = data.from != self.config.username;
-                let unseen = !(self.visible && platform::is_foreground(self.hwnd));
+                let unseen = !(self.visible && platform::is_foreground(self.hwnd, window));
                 if self.upsert_message(data) && theirs && unseen {
                     self.set_unread(self.unread + 1);
                 }
@@ -801,6 +861,7 @@ impl TerrorLinkApp {
                     Some((fraction, label))
                 };
             }
+            HostEvent::Notice(text) => self.push_toast(text, cx),
             HostEvent::Error(error) => {
                 self.host_error = Some(error.clone());
                 self.push_log(format!("[error] {error}"));
@@ -825,12 +886,28 @@ impl TerrorLinkApp {
         self.key_state.alt = event.alt;
         if !event.down {
             self.key_state.latched.remove(&event.vk);
+            if self.pending_focus == Some(event.vk) {
+                self.pending_focus = None;
+                if self.status.connected() {
+                    self.set_page(Page::Chat, cx);
+                    window.focus(&self.inputs.composer.focus_handle(cx));
+                }
+            }
             return;
         }
         if self.key_state.latched.insert(event.vk) || self.overlay.active {
-            let focused = self.visible && platform::is_foreground(self.hwnd);
+            let focused = self.visible && platform::is_foreground(self.hwnd, window);
             self.on_key(event.vk, focused, window, cx);
         }
+    }
+
+    fn on_portal_hotkey(&mut self, hotkey: Hotkey, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.visible && platform::is_foreground(self.hwnd, window);
+        if hotkey == Hotkey::Focus && focused && self.status.connected() {
+            window.focus(&self.inputs.composer.focus_handle(cx));
+            return;
+        }
+        self.run_hotkey(hotkey, focused, window, cx);
     }
 
     fn on_key(&mut self, vk: u32, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -853,60 +930,27 @@ impl TerrorLinkApp {
         if (!typing || binding_has_modifier(toggle))
             && binding_matches(toggle, vk, ctrl, shift, alt)
         {
-            self.toggle_window(window, cx);
+            self.run_hotkey(Hotkey::Toggle, focused, window, cx);
             return;
         }
-        let shown = self.visible
-            && platform::window_visible(self.hwnd)
-            && !platform::is_minimized(self.hwnd);
-        if !focused && binding_matches(&self.config.focus_key, vk, ctrl, shift, alt) {
-            if !shown && !self.config.focus_when_hidden {
-                return;
-            }
-            if self.overlay.enabled {
-                self.activate_overlay(cx);
+        if !typing && binding_matches(&self.config.focus_key, vk, ctrl, shift, alt) {
+            if focused {
+                self.pending_focus = self.status.connected().then_some(vk);
             } else {
-                self.set_page(Page::Chat, cx);
-                self.show(window, cx);
-                window.focus(&self.inputs.composer.focus_handle(cx));
+                self.run_hotkey(Hotkey::Focus, focused, window, cx);
             }
             return;
         }
-        if fires(&self.config.host_panel_key) {
-            let page = if focused && self.page == Page::Host {
-                Page::Chat
-            } else {
-                Page::Host
-            };
-            self.open_page(page, window, cx);
-            return;
-        }
-        if fires(&self.config.settings_key) {
-            let page = if focused && self.page == Page::Settings {
-                Page::Chat
-            } else {
-                Page::Settings
-            };
-            self.open_page(page, window, cx);
-            return;
-        }
-        if fires(&self.config.copy_invite_key) {
-            let invite = self.invite.clone();
-            if invite.is_empty() {
-                self.push_toast("No invite link yet. Start hosting first.", cx);
-            } else {
-                self.copy_text(&invite, cx);
-            }
-            return;
-        }
-        if fires(&self.config.host_toggle_key) {
-            if self.hosting {
-                self.stop_host(cx);
-                self.push_toast("Hosting stopped", cx);
-            } else {
-                self.start_host(cx);
-                self.push_toast("Hosting started", cx);
-            }
+        let fired = [
+            Hotkey::HostPanel,
+            Hotkey::Settings,
+            Hotkey::CopyInvite,
+            Hotkey::HostToggle,
+        ]
+        .into_iter()
+        .find(|hotkey| fires(binding_for(&self.config, *hotkey)));
+        if let Some(hotkey) = fired {
+            self.run_hotkey(hotkey, focused, window, cx);
             return;
         }
         let macros_allowed = if focused {
@@ -925,6 +969,69 @@ impl TerrorLinkApp {
                         attachment: None,
                         reply_to: None,
                     });
+                }
+            }
+        }
+    }
+
+    fn run_hotkey(
+        &mut self,
+        hotkey: Hotkey,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match hotkey {
+            Hotkey::Toggle => self.toggle_window(window, cx),
+            Hotkey::Focus => {
+                if !self.status.connected() {
+                    return;
+                }
+                let shown = self.visible
+                    && platform::window_visible(self.hwnd)
+                    && !platform::is_minimized(self.hwnd);
+                if !shown && !self.config.focus_when_hidden {
+                    return;
+                }
+                if self.overlay.enabled && self.key_hook.is_some() {
+                    self.activate_overlay(cx);
+                } else {
+                    self.set_page(Page::Chat, cx);
+                    self.show(window, cx);
+                    window.focus(&self.inputs.composer.focus_handle(cx));
+                }
+            }
+            Hotkey::HostPanel => {
+                let page = if focused && self.page == Page::Host {
+                    Page::Chat
+                } else {
+                    Page::Host
+                };
+                self.open_page(page, window, cx);
+            }
+            Hotkey::Settings => {
+                let page = if focused && self.page == Page::Settings {
+                    Page::Chat
+                } else {
+                    Page::Settings
+                };
+                self.open_page(page, window, cx);
+            }
+            Hotkey::CopyInvite => {
+                let invite = self.invite.clone();
+                if invite.is_empty() {
+                    self.push_toast("No invite link yet. Start hosting first.", cx);
+                } else {
+                    self.copy_text(&invite, cx);
+                }
+            }
+            Hotkey::HostToggle => {
+                if self.hosting {
+                    self.stop_host(cx);
+                    self.push_toast("Hosting stopped", cx);
+                } else {
+                    self.start_host(cx);
+                    self.push_toast("Hosting started", cx);
                 }
             }
         }
@@ -1520,6 +1627,59 @@ impl Focusable for TerrorLinkApp {
 
 impl Render for TerrorLinkApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.render_window(window, cx);
+        div()
+            .relative()
+            .size_full()
+            .child(content)
+            .children(resize_handles(window))
+    }
+}
+
+fn frameless() -> bool {
+    cfg!(target_os = "linux")
+}
+
+fn resize_handles(window: &Window) -> Vec<Div> {
+    if !frameless() || window.is_maximized() {
+        return Vec::new();
+    }
+    let edge = px(6.);
+    [
+        (ResizeEdge::Top, CursorStyle::ResizeUpDown),
+        (ResizeEdge::Bottom, CursorStyle::ResizeUpDown),
+        (ResizeEdge::Left, CursorStyle::ResizeLeftRight),
+        (ResizeEdge::Right, CursorStyle::ResizeLeftRight),
+        (ResizeEdge::TopLeft, CursorStyle::ResizeUpLeftDownRight),
+        (ResizeEdge::BottomRight, CursorStyle::ResizeUpLeftDownRight),
+        (ResizeEdge::TopRight, CursorStyle::ResizeUpRightDownLeft),
+        (ResizeEdge::BottomLeft, CursorStyle::ResizeUpRightDownLeft),
+    ]
+    .into_iter()
+    .map(|(side, cursor)| {
+        let handle = div().absolute().cursor(cursor).on_mouse_down(
+            gpui::MouseButton::Left,
+            move |_, window, cx| {
+                window.start_window_resize(side);
+                cx.stop_propagation();
+            },
+        );
+        match side {
+            ResizeEdge::Top => handle.top_0().left(edge).right(edge).h(edge),
+            ResizeEdge::Bottom => handle.bottom_0().left(edge).right(edge).h(edge),
+            ResizeEdge::Left => handle.left_0().top(edge).bottom(edge).w(edge),
+            ResizeEdge::Right => handle.right_0().top(edge).bottom(edge).w(edge),
+            ResizeEdge::TopLeft => handle.top_0().left_0().size(edge),
+            ResizeEdge::TopRight => handle.top_0().right_0().size(edge),
+            ResizeEdge::BottomLeft => handle.bottom_0().left_0().size(edge),
+            ResizeEdge::BottomRight => handle.bottom_0().right_0().size(edge),
+        }
+    })
+    .collect()
+}
+
+impl TerrorLinkApp {
+    fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme();
         if self.ensure_images() {
             cx.notify();
@@ -1540,6 +1700,9 @@ impl Render for TerrorLinkApp {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when(frameless() && !window.is_maximized(), |d| {
+                d.rounded(px(10.)).border_1().border_color(t.border)
+            })
             .bg(linear_gradient(
                 170.,
                 linear_color_stop(t.bg_raised.opacity(self.config.opacity), 0.),
@@ -1609,8 +1772,8 @@ impl TerrorLinkApp {
             .h_full()
             .items_center()
             .gap(px(9.))
-            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                platform::begin_drag(hwnd);
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                platform::begin_drag(hwnd, window);
                 cx.stop_propagation();
             })
             .when_some(self.logo.clone(), |d, logo| {
@@ -3298,6 +3461,37 @@ impl TerrorLinkApp {
             .gap(px(6.))
             .on_action(cx.listener(|this, _: &Submit, _, cx| this.save_settings(cx)))
             .child(section_label("Hotkeys"))
+            .when(
+                platform::CAN_ENABLE_KEYBOARD_ACCESS && self.key_hook.is_none(),
+                |d| {
+                    d.child(
+                        card()
+                            .gap(px(6.))
+                            .child(div().text_size(px(12.)).child("Global hotkeys are off"))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_faint)
+                                    .child("TerrorLink needs to read your keyboard to catch hotkeys, macros and overlay typing while you're in other apps. You'll be asked for your password once."),
+                            )
+                            .child(
+                                small_button(
+                                    "enable-keyboard",
+                                    if self.enabling_keyboard {
+                                        "Waiting for permission..."
+                                    } else {
+                                        "Turn on global hotkeys"
+                                    },
+                                    Some(Icon::Check),
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.enable_keyboard_access(cx)
+                                })),
+                            ),
+                    )
+                },
+            )
             .child(hotkeys)
             .child(section_label("Text macros"))
             .child(macros)
@@ -3807,6 +4001,17 @@ fn binding_matches(binding: &str, vk: u32, ctrl: bool, shift: bool, alt: bool) -
             .and_then(|n| n.parse::<u32>().ok())
             .map(|n| (1..=24).contains(&n) && vk == 111 + n)
             .unwrap_or(false),
+    }
+}
+
+fn binding_for(config: &Config, hotkey: Hotkey) -> &str {
+    match hotkey {
+        Hotkey::Toggle => &config.toggle_key,
+        Hotkey::Focus => &config.focus_key,
+        Hotkey::HostPanel => &config.host_panel_key,
+        Hotkey::Settings => &config.settings_key,
+        Hotkey::CopyInvite => &config.copy_invite_key,
+        Hotkey::HostToggle => &config.host_toggle_key,
     }
 }
 

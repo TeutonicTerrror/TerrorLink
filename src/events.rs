@@ -42,4 +42,5 @@ pub enum HostEvent {
     Download { fraction: f32, label: String },
     Error(String),
     Stopped(String),
+    Notice(String),
 }

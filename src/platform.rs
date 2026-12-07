@@ -22,6 +22,8 @@ pub struct KeyHook {
 
 impl KeyHook {
     pub fn stop(&self) {
+        #[cfg(target_os = "linux")]
+        evdev::set_capture(false);
         #[cfg(windows)]
         unsafe {
             use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -37,12 +39,60 @@ static CAPTURE_KEYS: AtomicBool = AtomicBool::new(false);
 
 pub fn set_key_capture(capture: bool) {
     CAPTURE_KEYS.store(capture, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    evdev::set_capture(capture);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkey {
+    Toggle,
+    Focus,
+    HostPanel,
+    Settings,
+    CopyInvite,
+    HostToggle,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Hotkey {
+    pub const ALL: [Hotkey; 6] = [
+        Hotkey::Toggle,
+        Hotkey::Focus,
+        Hotkey::HostPanel,
+        Hotkey::Settings,
+        Hotkey::CopyInvite,
+        Hotkey::HostToggle,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Hotkey::Toggle => "toggle",
+            Hotkey::Focus => "focus",
+            Hotkey::HostPanel => "host-panel",
+            Hotkey::Settings => "settings",
+            Hotkey::CopyInvite => "copy-invite",
+            Hotkey::HostToggle => "host-toggle",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Hotkey::Toggle => "Show or hide TerrorLink",
+            Hotkey::Focus => "Focus the TerrorLink composer",
+            Hotkey::HostPanel => "Open the host panel",
+            Hotkey::Settings => "Open settings",
+            Hotkey::CopyInvite => "Copy the invite link",
+            Hotkey::HostToggle => "Start or stop hosting",
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_modifier(vk: u32) -> bool {
     matches!(vk, 16 | 17 | 18 | 91 | 92 | 160..=165)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn apply_modifier(mods: u8, vk: u32, down: bool) -> u8 {
     if !(160..=165).contains(&vk) {
         return mods;
@@ -120,9 +170,529 @@ mod hook {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod evdev {
+    use super::{apply_modifier, KeyEvent, CAPTURE_KEYS, HOOK_SENDER};
+    use std::collections::HashSet;
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    const EVIOCGRAB: u64 = 0x4004_4590;
+    const EVIOCGBIT_KEY: u64 = (2 << 30) | (96 << 16) | (0x45 << 8) | 0x21;
+    const EV_KEY: u16 = 1;
+
+    struct Keyboard {
+        file: File,
+        held: AtomicUsize,
+        grabbed: AtomicBool,
+    }
+
+    impl Keyboard {
+        fn set_grab(&self, grab: bool) {
+            if self.grabbed.swap(grab, Ordering::SeqCst) != grab {
+                unsafe {
+                    libc::ioctl(self.file.as_raw_fd(), EVIOCGRAB as _, grab as libc::c_int);
+                }
+            }
+        }
+
+        fn sync_grab(&self) {
+            let capture = CAPTURE_KEYS.load(Ordering::SeqCst);
+            if !capture {
+                self.set_grab(false);
+            } else if self.held.load(Ordering::SeqCst) == 0 {
+                self.set_grab(true);
+            }
+        }
+    }
+
+    static KEYBOARDS: OnceLock<Vec<Arc<Keyboard>>> = OnceLock::new();
+    static MODIFIERS: AtomicU8 = AtomicU8::new(0);
+
+    pub fn set_capture(_capture: bool) {
+        for keyboard in KEYBOARDS.get().into_iter().flatten() {
+            keyboard.sync_grab();
+        }
+    }
+
+    fn is_keyboard(file: &File) -> bool {
+        let mut bits = [0u8; 96];
+        let read = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGBIT_KEY as _, bits.as_mut_ptr()) };
+        let has = |code: usize| bits[code / 8] >> (code % 8) & 1 == 1;
+        read > 0 && [28, 30, 44, 57].into_iter().all(has)
+    }
+
+    pub fn start() -> bool {
+        let keyboards: Vec<Arc<Keyboard>> = std::fs::read_dir("/dev/input")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
+            .filter_map(|entry| File::open(entry.path()).ok())
+            .filter(is_keyboard)
+            .map(|file| {
+                Arc::new(Keyboard {
+                    file,
+                    held: AtomicUsize::new(0),
+                    grabbed: AtomicBool::new(false),
+                })
+            })
+            .collect();
+        if keyboards.is_empty() || KEYBOARDS.set(keyboards.clone()).is_err() {
+            return false;
+        }
+        for keyboard in keyboards {
+            let _ = std::thread::Builder::new()
+                .name("terrorlink-evdev".into())
+                .spawn(move || read(keyboard));
+        }
+        true
+    }
+
+    fn read(keyboard: Arc<Keyboard>) {
+        let mut held = HashSet::new();
+        let mut buffer = [0u8; std::mem::size_of::<libc::input_event>()];
+        while (&keyboard.file).read_exact(&mut buffer).is_ok() {
+            let event: libc::input_event =
+                unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
+            if event.type_ != EV_KEY {
+                continue;
+            }
+            let down = event.value != 0;
+            if down {
+                held.insert(event.code);
+            } else {
+                held.remove(&event.code);
+            }
+            keyboard.held.store(held.len(), Ordering::SeqCst);
+            if let (Some(vk), Some(sender)) = (vk_from_evdev(event.code), HOOK_SENDER.get()) {
+                let mods = apply_modifier(MODIFIERS.load(Ordering::SeqCst), vk, down);
+                MODIFIERS.store(mods, Ordering::SeqCst);
+                let _ = sender.send(KeyEvent {
+                    vk,
+                    down,
+                    ctrl: mods & 0b0000_1100 != 0,
+                    shift: mods & 0b0000_0011 != 0,
+                    alt: mods & 0b0011_0000 != 0,
+                });
+            }
+            keyboard.sync_grab();
+        }
+        keyboard.set_grab(false);
+    }
+
+    pub(super) fn vk_from_evdev(code: u16) -> Option<u32> {
+        let row = |start: u16, keys: &str| {
+            code.checked_sub(start)
+                .and_then(|i| keys.as_bytes().get(i as usize))
+                .map(|&key| key as u32)
+        };
+        let vk = match code {
+            1 => 27,
+            2..=10 => 47 + code as u32,
+            11 => 48,
+            12 => 189,
+            13 => 187,
+            14 => 8,
+            15 => 9,
+            16..=25 => row(16, "QWERTYUIOP")?,
+            26 => 219,
+            27 => 221,
+            28 | 96 => 13,
+            29 => 162,
+            30..=38 => row(30, "ASDFGHJKL")?,
+            39 => 186,
+            40 => 222,
+            41 => 192,
+            42 => 160,
+            43 => 220,
+            44..=50 => row(44, "ZXCVBNM")?,
+            51 => 188,
+            52 => 190,
+            53 => 191,
+            54 => 161,
+            55 => 106,
+            56 => 164,
+            57 => 32,
+            58 => 20,
+            59..=68 => 53 + code as u32,
+            69 => 144,
+            70 => 145,
+            71 => 103,
+            72 => 104,
+            73 => 105,
+            74 => 109,
+            75 => 100,
+            76 => 101,
+            77 => 102,
+            78 => 107,
+            79 => 97,
+            80 => 98,
+            81 => 99,
+            82 => 96,
+            83 => 110,
+            86 => 226,
+            87 => 122,
+            88 => 123,
+            97 => 163,
+            98 => 111,
+            100 => 165,
+            102 => 36,
+            103 => 38,
+            104 => 33,
+            105 => 37,
+            106 => 39,
+            107 => 35,
+            108 => 40,
+            109 => 34,
+            110 => 45,
+            111 => 46,
+            125 => 91,
+            126 => 92,
+            183..=194 => code as u32 - 59,
+            _ => return None,
+        };
+        Some(vk)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod portal {
+    use super::Hotkey;
+    use futures_util::StreamExt;
+    use std::collections::HashMap;
+    use tokio::sync::mpsc::UnboundedSender;
+    use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+    use zbus::{Connection, MatchRule, MessageStream};
+
+    pub const APP_ID: &str = "io.github.TeutonicTerrror.TerrorLink";
+    const DESTINATION: &str = "org.freedesktop.portal.Desktop";
+    const PATH: &str = "/org/freedesktop/portal/desktop";
+    const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+
+    pub fn trigger(binding: &str) -> Option<String> {
+        let mut parts: Vec<&str> = binding
+            .split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if binding.trim_end().ends_with("++") || binding.trim() == "+" {
+            parts.push("+");
+        }
+        let key = parts.pop()?;
+        let mut modifiers = Vec::new();
+        for part in parts {
+            match part.to_ascii_lowercase().as_str() {
+                "control" | "ctrl" => modifiers.push("CTRL"),
+                "shift" => modifiers.push("SHIFT"),
+                "alt" => modifiers.push("ALT"),
+                _ => return None,
+            }
+        }
+        if modifiers.is_empty() {
+            return None;
+        }
+        let lower = key.to_ascii_lowercase();
+        let mut chars = lower.chars();
+        let name = match (chars.next()?, chars.next()) {
+            (c, None) if c.is_ascii_alphanumeric() => c.to_string(),
+            (c, None) => match c {
+                '/' => "slash",
+                '[' => "bracketleft",
+                ']' => "bracketright",
+                '.' => "period",
+                ',' => "comma",
+                ';' => "semicolon",
+                '\'' => "apostrophe",
+                '-' => "minus",
+                '=' => "equal",
+                '+' => "plus",
+                '`' => "grave",
+                '\\' => "backslash",
+                _ => return None,
+            }
+            .to_string(),
+            _ => match lower.as_str() {
+                "space" => "space".to_string(),
+                "tab" => "Tab".to_string(),
+                "enter" | "return" => "Return".to_string(),
+                "escape" | "esc" => "Escape".to_string(),
+                "backspace" => "BackSpace".to_string(),
+                "delete" | "del" => "Delete".to_string(),
+                "insert" | "ins" => "Insert".to_string(),
+                "home" => "Home".to_string(),
+                "end" => "End".to_string(),
+                "pageup" => "Page_Up".to_string(),
+                "pagedown" => "Page_Down".to_string(),
+                "up" => "Up".to_string(),
+                "down" => "Down".to_string(),
+                "left" => "Left".to_string(),
+                "right" => "Right".to_string(),
+                other => {
+                    let n: u32 = other.strip_prefix('f')?.parse().ok()?;
+                    if !(1..=24).contains(&n) {
+                        return None;
+                    }
+                    format!("F{n}")
+                }
+            },
+        };
+        modifiers.push(&name);
+        Some(modifiers.join("+"))
+    }
+
+    async fn request<B>(
+        connection: &Connection,
+        sender: &str,
+        token: &str,
+        method: &str,
+        body: &B,
+    ) -> zbus::Result<()>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        let path = format!("{PATH}/request/{sender}/{token}");
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.portal.Request")?
+            .member("Response")?
+            .path(path.as_str())?
+            .build();
+        let mut responses = MessageStream::for_match_rule(rule, connection, Some(1)).await?;
+        connection
+            .call_method(Some(DESTINATION), PATH, Some(SHORTCUTS), method, body)
+            .await?;
+        let message = responses
+            .next()
+            .await
+            .ok_or_else(|| zbus::Error::Failure(format!("{method} got no response")))??;
+        let (code, _): (u32, HashMap<String, OwnedValue>) = message.body().deserialize()?;
+        if code != 0 {
+            return Err(zbus::Error::Failure(format!("{method} was declined")));
+        }
+        Ok(())
+    }
+
+    pub async fn release() -> zbus::Result<()> {
+        let connection = zbus::connection::Builder::session()?.build().await?;
+        for hotkey in Hotkey::ALL {
+            let _ = connection
+                .call_method(
+                    Some("org.kde.kglobalaccel"),
+                    "/kglobalaccel",
+                    Some("org.kde.KGlobalAccel"),
+                    "unregister",
+                    &(APP_ID, hotkey.id()),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn run(
+        bindings: Vec<(Hotkey, String)>,
+        sender: UnboundedSender<Hotkey>,
+    ) -> zbus::Result<()> {
+        let connection = zbus::connection::Builder::session()?.build().await?;
+        connection
+            .call_method(
+                Some(DESTINATION),
+                PATH,
+                Some("org.freedesktop.host.portal.Registry"),
+                "Register",
+                &(APP_ID, HashMap::<&str, Value>::new()),
+            )
+            .await?;
+        let name = connection
+            .unique_name()
+            .map(|name| name.trim_start_matches(':').replace('.', "_"))
+            .unwrap_or_default();
+        let session_token = format!("terrorlink{}", std::process::id());
+        let session = format!("{PATH}/session/{name}/{session_token}");
+
+        let create = HashMap::from([
+            ("handle_token", Value::from("terrorlink_create")),
+            ("session_handle_token", Value::from(session_token.as_str())),
+        ]);
+        request(
+            &connection,
+            &name,
+            "terrorlink_create",
+            "CreateSession",
+            &(create,),
+        )
+        .await?;
+
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface(SHORTCUTS)?
+            .member("Activated")?
+            .build();
+        let mut activated = MessageStream::for_match_rule(rule, &connection, None).await?;
+
+        let shortcuts: Vec<(&str, HashMap<&str, Value>)> = bindings
+            .iter()
+            .map(|(hotkey, binding)| {
+                let mut info = HashMap::from([("description", Value::from(hotkey.description()))]);
+                if let Some(trigger) = trigger(binding) {
+                    info.insert("preferred_trigger", Value::from(trigger));
+                }
+                (hotkey.id(), info)
+            })
+            .collect();
+        let bind = HashMap::from([("handle_token", Value::from("terrorlink_bind"))]);
+        let session_path = ObjectPath::try_from(session.as_str())?;
+        request(
+            &connection,
+            &name,
+            "terrorlink_bind",
+            "BindShortcuts",
+            &(session_path, shortcuts, "", bind),
+        )
+        .await?;
+        crate::config::append_log("[hotkeys] desktop portal shortcuts bound");
+
+        while let Some(Ok(message)) = activated.next().await {
+            let Ok((_, id, _, _)) =
+                message
+                    .body()
+                    .deserialize::<(ObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+            else {
+                continue;
+            };
+            if let Some(hotkey) = Hotkey::ALL.into_iter().find(|hotkey| hotkey.id() == id) {
+                if sender.send(hotkey).is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn start_shortcut_portal(
+    runtime: &tokio::runtime::Runtime,
+    bindings: Vec<(Hotkey, String)>,
+    sender: UnboundedSender<Hotkey>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(runtime.spawn(async move {
+            if let Err(error) = portal::run(bindings, sender).await {
+                crate::config::append_log(&format!("global shortcuts portal failed: {error}"));
+            }
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (runtime, bindings, sender);
+        None
+    }
+}
+
+pub fn release_portal_shortcuts(runtime: &tokio::runtime::Runtime) {
+    #[cfg(target_os = "linux")]
+    runtime.spawn(async {
+        let _ = portal::release().await;
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = runtime;
+}
+
+pub const CAN_ENABLE_KEYBOARD_ACCESS: bool = cfg!(target_os = "linux");
+
+pub fn enable_keyboard_access() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        const RULE: &str = "SUBSYSTEM==\"input\", KERNEL==\"event*\", ENV{ID_INPUT_KEYBOARD}==\"1\", TAG+=\"uaccess\"\n";
+        const SCRIPT: &str = "cat > /etc/udev/rules.d/70-terrorlink-keyboard.rules && udevadm control --reload && udevadm trigger --subsystem-match=input --action=change && udevadm settle";
+        let Ok(mut child) = Command::new("pkexec")
+            .args(["/bin/sh", "-c", SCRIPT])
+            .stdin(Stdio::piped())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(RULE.as_bytes());
+        }
+        child.wait().is_ok_and(|status| status.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub fn retry_key_hook() -> Option<KeyHook> {
+    #[cfg(target_os = "linux")]
+    {
+        evdev::start().then_some(KeyHook { thread_id: 0 })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub fn integrate_desktop() {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(data) = dirs::data_dir() else {
+            return;
+        };
+        let Some(exe) = std::env::var_os("APPIMAGE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+        else {
+            return;
+        };
+        let template =
+            include_str!("../packaging/linux/io.github.TeutonicTerrror.TerrorLink.desktop");
+        let entry = template
+            .lines()
+            .map(|line| {
+                if line.starts_with("Exec=") {
+                    format!("Exec=\"{}\" %U", exe.display())
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let desktop = data.join("applications").join(format!("{APP_ID}.desktop"));
+        if std::fs::read_to_string(&desktop).ok().as_deref() != Some(entry.as_str()) {
+            let _ = std::fs::create_dir_all(data.join("applications"));
+            let _ = std::fs::write(&desktop, entry);
+        }
+        let icon = data.join("icons/hicolor/256x256/apps/terrorlink.png");
+        if !icon.exists() {
+            if let Some(rgba) = crate::theme::render_logo_rgba(256) {
+                if let Some(image) = image::RgbaImage::from_raw(256, 256, rgba) {
+                    let _ = std::fs::create_dir_all(icon.parent().unwrap_or(&data));
+                    let _ = image.save_with_format(&icon, image::ImageFormat::Png);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub const APP_ID: &str = portal::APP_ID;
+
 pub fn start_key_hook(sender: UnboundedSender<KeyEvent>) -> Option<KeyHook> {
     if HOOK_SENDER.set(sender).is_err() {
         return None;
+    }
+    #[cfg(target_os = "linux")]
+    if evdev::start() {
+        return Some(KeyHook { thread_id: 0 });
     }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<u32>>();
     thread::Builder::new()
@@ -147,7 +717,7 @@ pub enum TrayAction {
     Quit,
 }
 
-pub struct Tray {
+pub struct TrayState {
     icon_rgba: Vec<u8>,
     size: u32,
     tray: TrayIcon,
@@ -155,7 +725,7 @@ pub struct Tray {
     toggle_item: MenuItem,
 }
 
-impl Tray {
+impl TrayState {
     pub fn set_hosting(&self, hosting: bool) {
         self.host_item.set_text(if hosting {
             "Stop hosting"
@@ -198,11 +768,91 @@ impl Tray {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub type Tray = TrayState;
+
+#[cfg(not(target_os = "linux"))]
 pub fn create_tray(
     icon_rgba: Vec<u8>,
     size: u32,
     actions: UnboundedSender<TrayAction>,
 ) -> Option<Tray> {
+    build_tray(icon_rgba, size, actions)
+}
+
+#[cfg(target_os = "linux")]
+type TrayCommand = Box<dyn FnOnce(&TrayState) + Send>;
+
+#[cfg(target_os = "linux")]
+pub struct Tray {
+    commands: std::sync::mpsc::Sender<TrayCommand>,
+}
+
+#[cfg(target_os = "linux")]
+impl Tray {
+    fn run(&self, command: impl FnOnce(&TrayState) + Send + 'static) {
+        let _ = self.commands.send(Box::new(command));
+    }
+
+    pub fn set_hosting(&self, hosting: bool) {
+        self.run(move |tray| tray.set_hosting(hosting));
+    }
+
+    pub fn set_unread(&self, count: u32) {
+        self.run(move |tray| tray.set_unread(count));
+    }
+
+    pub fn set_window_visible(&self, visible: bool) {
+        self.run(move |tray| tray.set_window_visible(visible));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn create_tray(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    actions: UnboundedSender<TrayAction>,
+) -> Option<Tray> {
+    let (commands, inbox) = std::sync::mpsc::channel::<TrayCommand>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+    thread::Builder::new()
+        .name("terrorlink-tray".into())
+        .spawn(move || {
+            if gtk::init().is_err() {
+                let _ = ready_tx.send(false);
+                return;
+            }
+            let Some(tray) = build_tray(icon_rgba, size, actions) else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let _ = ready_tx.send(true);
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || loop {
+                match inbox.try_recv() {
+                    Ok(command) => command(&tray),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        return gtk::glib::ControlFlow::Continue
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        gtk::main_quit();
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                }
+            });
+            gtk::main();
+        })
+        .ok()?;
+    ready_rx
+        .recv()
+        .unwrap_or(false)
+        .then_some(Tray { commands })
+}
+
+fn build_tray(
+    icon_rgba: Vec<u8>,
+    size: u32,
+    actions: UnboundedSender<TrayAction>,
+) -> Option<TrayState> {
     let menu = Menu::new();
     let toggle = MenuItem::with_id("toggle", "Hide TerrorLink", true, None);
     let host = MenuItem::with_id("host", "Start hosting", true, None);
@@ -248,7 +898,7 @@ pub fn create_tray(
         .with_menu_on_left_click(false)
         .build()
         .ok()?;
-    Some(Tray {
+    Some(TrayState {
         icon_rgba,
         size,
         tray,
@@ -368,8 +1018,27 @@ pub fn claim_single_instance(wait: bool) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = wait;
-        true
+        let path = crate::config::app_dir().join("instance.lock");
+        let _ = std::fs::create_dir_all(crate::config::app_dir());
+        let Ok(file) = std::fs::File::create(&path) else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    std::mem::forget(file);
+                    return true;
+                }
+                Err(std::fs::TryLockError::WouldBlock)
+                    if wait && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return false,
+                Err(std::fs::TryLockError::Error(_)) => return true,
+            }
+        }
     }
 }
 
@@ -393,6 +1062,14 @@ pub fn show_already_running() {
             w!("TerrorLink"),
             MB_OK | MB_ICONINFORMATION,
         );
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let socket = crate::config::app_dir().join("instance.sock");
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) {
+            let _ = stream.write_all(b"show");
+        }
     }
 }
 
@@ -418,8 +1095,21 @@ pub fn listen_for_second_launch(
             }
         });
     }
-    #[cfg(not(windows))]
-    let _ = (runtime, actions);
+    #[cfg(unix)]
+    {
+        let socket = crate::config::app_dir().join("instance.sock");
+        let _ = std::fs::remove_file(&socket);
+        let Ok(listener) = std::os::unix::net::UnixListener::bind(&socket) else {
+            return;
+        };
+        runtime.spawn_blocking(move || {
+            for stream in listener.incoming() {
+                if stream.is_err() || actions.send(TrayAction::Click).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 pub fn hwnd_of(window: &gpui::Window) -> isize {
@@ -566,17 +1256,216 @@ mod win {
 }
 
 #[cfg(windows)]
+pub fn is_foreground(raw: isize, _window: &gpui::Window) -> bool {
+    win::is_foreground(raw)
+}
+
+#[cfg(windows)]
 pub use win::{
-    begin_drag, hide as hide_window, is_foreground, is_minimized, is_visible as window_visible,
-    round_corners, set_topmost, show as show_window,
+    is_minimized, is_visible as window_visible, round_corners, set_topmost, show as show_window,
 };
 
+#[cfg(windows)]
+pub fn begin_drag(raw: isize, _window: &mut gpui::Window) {
+    win::begin_drag(raw);
+}
+
+#[cfg(windows)]
+pub fn minimize_to_tray(raw: isize, _window: &mut gpui::Window) {
+    win::hide(raw);
+}
+
 #[cfg(not(windows))]
-pub fn hide_window(_raw: isize) {}
+pub fn begin_drag(_raw: isize, window: &mut gpui::Window) {
+    window.start_window_move();
+}
+
 #[cfg(not(windows))]
-pub fn show_window(_raw: isize, _activate: bool, _topmost: bool) {}
+pub fn minimize_to_tray(_raw: isize, window: &mut gpui::Window) {
+    window.minimize_window();
+    #[cfg(target_os = "linux")]
+    kwin::window("w.skipTaskbar = true; w.skipSwitcher = true; w.minimized = true;");
+}
+
+#[cfg(target_os = "linux")]
+mod kwin {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    use tokio::sync::mpsc::{self, UnboundedSender};
+
+    static QUEUE: OnceLock<UnboundedSender<String>> = OnceLock::new();
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    pub fn available() -> bool {
+        AVAILABLE.load(Ordering::SeqCst)
+    }
+
+    pub fn window(action: &str) {
+        if let Some(queue) = QUEUE.get() {
+            let _ = queue.send(format!(
+                "for (const w of workspace.windowList()) {{ if (w.pid === {}) {{ {action} }} }}",
+                std::process::id()
+            ));
+        }
+    }
+
+    pub fn init(runtime: &tokio::runtime::Runtime) {
+        let (queue, mut scripts) = mpsc::unbounded_channel::<String>();
+        if QUEUE.set(queue).is_err() {
+            return;
+        }
+        runtime.spawn(async move {
+            let Ok(builder) = zbus::connection::Builder::session() else {
+                return;
+            };
+            let Ok(connection) = builder.build().await else {
+                return;
+            };
+            let owned = connection
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "NameHasOwner",
+                    &("org.kde.KWin",),
+                )
+                .await
+                .ok()
+                .and_then(|reply| reply.body().deserialize::<bool>().ok())
+                .unwrap_or(false);
+            if !owned {
+                return;
+            }
+            AVAILABLE.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let directory = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let path = directory.join(format!("terrorlink-kwin-{}.js", std::process::id()));
+            let mut count = 0u64;
+            while let Some(script) = scripts.recv().await {
+                count += 1;
+                let name = format!("terrorlink-{}-{count}", std::process::id());
+                if tokio::fs::write(&path, script).await.is_err() {
+                    continue;
+                }
+                let _ = run(&connection, &path, &name).await;
+            }
+            let _ = tokio::fs::remove_file(&path).await;
+        });
+    }
+
+    async fn run(
+        connection: &zbus::Connection,
+        path: &std::path::Path,
+        name: &str,
+    ) -> zbus::Result<()> {
+        let path = path.to_string_lossy();
+        let id: i32 = connection
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Scripting",
+                Some("org.kde.kwin.Scripting"),
+                "loadScript",
+                &(path.as_ref(), name),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        if id >= 0 {
+            let _ = connection
+                .call_method(
+                    Some("org.kde.KWin"),
+                    format!("/Scripting/Script{id}").as_str(),
+                    Some("org.kde.kwin.Script"),
+                    "run",
+                    &(),
+                )
+                .await;
+        }
+        connection
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Scripting",
+                Some("org.kde.kwin.Scripting"),
+                "unloadScript",
+                &(name,),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+pub fn copy_to_system_clipboard(runtime: &tokio::runtime::Runtime, text: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let text = text.to_string();
+        runtime.spawn(async move {
+            let klipper = async {
+                let connection = zbus::connection::Builder::session()?.build().await?;
+                connection
+                    .call_method(
+                        Some("org.kde.klipper"),
+                        "/klipper",
+                        Some("org.kde.klipper.klipper"),
+                        "setClipboardContents",
+                        &(text.as_str(),),
+                    )
+                    .await?;
+                Ok::<(), zbus::Error>(())
+            }
+            .await;
+            if klipper.is_err() {
+                use tokio::io::AsyncWriteExt;
+                if let Ok(mut child) = tokio::process::Command::new("wl-copy")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes()).await;
+                    }
+                    let _ = child.wait().await;
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (runtime, text);
+}
+
+pub fn init_window_manager(runtime: &tokio::runtime::Runtime) {
+    #[cfg(target_os = "linux")]
+    kwin::init(runtime);
+    #[cfg(not(target_os = "linux"))]
+    let _ = runtime;
+}
+
+pub fn activate_window(window: &mut gpui::Window) {
+    #[cfg(target_os = "linux")]
+    if kwin::available() {
+        return;
+    }
+    window.activate_window();
+}
+
 #[cfg(not(windows))]
-pub fn set_topmost(_raw: isize, _topmost: bool, _no_activate: bool) {}
+pub fn show_window(_raw: isize, activate: bool, topmost: bool) {
+    #[cfg(target_os = "linux")]
+    kwin::window(&format!(
+        "w.skipTaskbar = false; w.skipSwitcher = false; w.minimized = false; w.keepAbove = {topmost};{}",
+        if activate { " workspace.activeWindow = w;" } else { "" }
+    ));
+    #[cfg(not(target_os = "linux"))]
+    let _ = (activate, topmost);
+}
+#[cfg(not(windows))]
+pub fn set_topmost(_raw: isize, topmost: bool, _no_activate: bool) {
+    #[cfg(target_os = "linux")]
+    kwin::window(&format!("w.keepAbove = {topmost};"));
+    #[cfg(not(target_os = "linux"))]
+    let _ = topmost;
+}
 #[cfg(not(windows))]
 pub fn window_visible(_raw: isize) -> bool {
     true
@@ -584,16 +1473,15 @@ pub fn window_visible(_raw: isize) -> bool {
 #[cfg(not(windows))]
 pub fn round_corners(_raw: isize) {}
 #[cfg(not(windows))]
-pub fn begin_drag(_raw: isize) {}
-#[cfg(not(windows))]
 pub fn is_minimized(_raw: isize) -> bool {
     false
 }
 #[cfg(not(windows))]
-pub fn is_foreground(_raw: isize) -> bool {
-    true
+pub fn is_foreground(_raw: isize, window: &gpui::Window) -> bool {
+    window.is_window_active()
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum ClipboardAttachment {
     Files(Vec<std::path::PathBuf>),
     Png(Vec<u8>),
@@ -688,6 +1576,7 @@ pub fn read_clipboard_attachment() -> Option<ClipboardAttachment> {
     None
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     let read_u32 = |at: usize| Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
     let header_size = read_u32(0)?;
@@ -738,6 +1627,7 @@ pub fn play_mention_sound() {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn chime() -> Vec<u8> {
     const RATE: u32 = 22050;
     let mut samples: Vec<i16> = Vec::new();
@@ -785,6 +1675,34 @@ mod tests {
             "letters change nothing"
         );
         assert_eq!(super::apply_modifier(held, 163, false), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evdev_codes_map_to_virtual_keys() {
+        let vk = super::evdev::vk_from_evdev;
+        assert_eq!(vk(30), Some(65));
+        assert_eq!(vk(50), Some(77));
+        assert_eq!(vk(2), Some(49));
+        assert_eq!(vk(11), Some(48));
+        assert_eq!(vk(59), Some(112));
+        assert_eq!(vk(88), Some(123));
+        assert_eq!(vk(183), Some(124));
+        assert_eq!(vk(53), Some(191));
+        assert_eq!(vk(29), Some(162));
+        assert_eq!(vk(0), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bindings_become_portal_triggers() {
+        let trigger = super::portal::trigger;
+        assert_eq!(trigger("Control+H").as_deref(), Some("CTRL+h"));
+        assert_eq!(trigger("Control+Shift+S").as_deref(), Some("CTRL+SHIFT+s"));
+        assert_eq!(trigger("Alt+F5").as_deref(), Some("ALT+F5"));
+        assert_eq!(trigger("Control+/").as_deref(), Some("CTRL+slash"));
+        assert_eq!(trigger("/"), None);
+        assert_eq!(trigger("]"), None);
     }
 
     #[test]

@@ -14,6 +14,17 @@ use crate::events::HostEvent;
 
 const LATEST_URL: &str = "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
 
+#[cfg(windows)]
+const ASSET: &str = "cloudflared-windows-amd64.exe";
+#[cfg(not(windows))]
+const ASSET: &str = "cloudflared-linux-amd64";
+
+const BINARY: &str = if cfg!(windows) {
+    "cloudflared.exe"
+} else {
+    "cloudflared"
+};
+
 pub fn start(
     runtime: &tokio::runtime::Runtime,
     port: u16,
@@ -158,17 +169,33 @@ fn extract_url(line: &str) -> Option<String> {
 
 pub fn check_update(runtime: &tokio::runtime::Runtime, ui: UnboundedSender<HostEvent>) {
     runtime.spawn(async move {
-        let _ = ui.send(HostEvent::Status(
-            "Checking for the latest cloudflared".into(),
+        let _ = ui.send(HostEvent::Notice(
+            "Checking for cloudflared updates...".into(),
         ));
+        let version_file = config::cloudflared_dir().join("version.txt");
+        let before = tokio::fs::read_to_string(&version_file)
+            .await
+            .unwrap_or_default();
         match ensure_latest(&ui).await {
             Ok(_) => {
-                let _ = ui.send(HostEvent::Status("cloudflared is up to date".into()));
+                let after = tokio::fs::read_to_string(&version_file)
+                    .await
+                    .unwrap_or_default();
+                let after = after.trim();
+                let notice = if after.is_empty() {
+                    "cloudflared is up to date".to_string()
+                } else if before.trim() == after {
+                    format!("cloudflared {after} is up to date")
+                } else {
+                    format!("cloudflared updated to {after}")
+                };
+                let _ = ui.send(HostEvent::Log(format!("[host] {notice}")));
+                let _ = ui.send(HostEvent::Notice(notice));
             }
             Err(error) => {
-                let _ = ui.send(HostEvent::Error(format!(
-                    "cloudflared update failed: {error}"
-                )));
+                let message = format!("cloudflared update failed: {error}");
+                let _ = ui.send(HostEvent::Error(message.clone()));
+                let _ = ui.send(HostEvent::Notice(message));
             }
         }
     });
@@ -177,7 +204,7 @@ pub fn check_update(runtime: &tokio::runtime::Runtime, ui: UnboundedSender<HostE
 async fn ensure_latest(ui: &UnboundedSender<HostEvent>) -> anyhow::Result<PathBuf> {
     let directory = config::cloudflared_dir();
     tokio::fs::create_dir_all(&directory).await?;
-    let binary = directory.join("cloudflared.exe");
+    let binary = directory.join(BINARY);
     let version_file = directory.join("version.txt");
     let cached_version = tokio::fs::read_to_string(&version_file)
         .await
@@ -230,7 +257,7 @@ async fn ensure_latest(ui: &UnboundedSender<HostEvent>) -> anyhow::Result<PathBu
         assets.iter().find(|asset| {
             asset["name"]
                 .as_str()
-                .map(|name| name.eq_ignore_ascii_case("cloudflared-windows-amd64.exe"))
+                .map(|name| name.eq_ignore_ascii_case(ASSET))
                 .unwrap_or(false)
         })
     });
@@ -239,7 +266,7 @@ async fn ensure_latest(ui: &UnboundedSender<HostEvent>) -> anyhow::Result<PathBu
         if binary.exists() {
             return Ok(binary);
         }
-        anyhow::bail!("the latest release has no Windows amd64 binary");
+        anyhow::bail!("the latest release has no {ASSET} binary");
     };
 
     if binary.exists() && !tag.is_empty() && cached_version == tag {
@@ -273,7 +300,7 @@ async fn ensure_latest(ui: &UnboundedSender<HostEvent>) -> anyhow::Result<PathBu
         .await
         .and_then(|response| response.error_for_status())?;
     let total = response.content_length().unwrap_or(0);
-    let temp = directory.join("cloudflared.exe.new");
+    let temp = directory.join(format!("{BINARY}.new"));
     let mut file = tokio::fs::File::create(&temp).await?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
@@ -307,6 +334,11 @@ async fn ensure_latest(ui: &UnboundedSender<HostEvent>) -> anyhow::Result<PathBu
         }
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).await?;
+    }
     if binary.exists() {
         let _ = tokio::fs::remove_file(&binary).await;
     }
