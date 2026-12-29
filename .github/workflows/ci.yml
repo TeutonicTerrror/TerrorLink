@@ -17,4 +17,6 @@ jobs:
   build:
     uses: ./.github/workflows/build.yml
     with:
+      checks: true
+      fast: true
       retention-days: 14

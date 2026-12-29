@@ -1115,6 +1115,10 @@ pub fn listen_for_second_launch(
 pub fn hwnd_of(window: &gpui::Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        #[cfg(target_os = "linux")]
+        Ok(RawWindowHandle::Xcb(handle)) => handle.window.get() as isize,
+        #[cfg(target_os = "linux")]
+        Ok(RawWindowHandle::Xlib(handle)) => handle.window as isize,
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
         _ => 0,
     }
@@ -1277,6 +1281,10 @@ pub fn minimize_to_tray(raw: isize, _window: &mut gpui::Window) {
 
 #[cfg(not(windows))]
 pub fn begin_drag(_raw: isize, window: &mut gpui::Window) {
+    #[cfg(target_os = "linux")]
+    if crate::kwin_input::request_drag() {
+        return;
+    }
     window.start_window_move();
 }
 
@@ -1284,7 +1292,10 @@ pub fn begin_drag(_raw: isize, window: &mut gpui::Window) {
 pub fn minimize_to_tray(_raw: isize, window: &mut gpui::Window) {
     window.minimize_window();
     #[cfg(target_os = "linux")]
-    kwin::window("w.skipTaskbar = true; w.skipSwitcher = true; w.minimized = true;");
+    kwin::window(
+        "w.skipTaskbar = true; w.skipSwitcher = true; w.minimized = true;",
+        false,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1294,24 +1305,30 @@ mod kwin {
     use std::time::Duration;
     use tokio::sync::mpsc::{self, UnboundedSender};
 
-    static QUEUE: OnceLock<UnboundedSender<String>> = OnceLock::new();
+    static QUEUE: OnceLock<UnboundedSender<(String, bool)>> = OnceLock::new();
     static AVAILABLE: AtomicBool = AtomicBool::new(false);
 
     pub fn available() -> bool {
         AVAILABLE.load(Ordering::SeqCst)
     }
 
-    pub fn window(action: &str) {
+    pub fn window(action: &str, topmost: bool) {
         if let Some(queue) = QUEUE.get() {
-            let _ = queue.send(format!(
+            let _ = queue.send((
+                format!(
                 "for (const w of workspace.windowList()) {{ if (w.pid === {}) {{ {action} }} }}",
                 std::process::id()
+            ),
+                topmost,
             ));
         }
     }
 
-    pub fn init(runtime: &tokio::runtime::Runtime) {
-        let (queue, mut scripts) = mpsc::unbounded_channel::<String>();
+    pub fn init(
+        runtime: &tokio::runtime::Runtime,
+        events: UnboundedSender<crate::kwin_input::Event>,
+    ) {
+        let (queue, mut scripts) = mpsc::unbounded_channel::<(String, bool)>();
         if QUEUE.set(queue).is_err() {
             return;
         }
@@ -1322,44 +1339,282 @@ mod kwin {
             let Ok(connection) = builder.build().await else {
                 return;
             };
-            let owned = connection
+            let owner = connection
                 .call_method(
                     Some("org.freedesktop.DBus"),
                     "/org/freedesktop/DBus",
                     Some("org.freedesktop.DBus"),
-                    "NameHasOwner",
+                    "GetNameOwner",
                     &("org.kde.KWin",),
                 )
                 .await
                 .ok()
-                .and_then(|reply| reply.body().deserialize::<bool>().ok())
-                .unwrap_or(false);
-            if !owned {
+                .and_then(|reply| reply.body().deserialize::<String>().ok());
+            let Some(owner) = owner else {
                 return;
-            }
+            };
             AVAILABLE.store(true, Ordering::SeqCst);
+            let input = crate::kwin_input::Input {
+                owner,
+                events,
+                runtime: tokio::runtime::Handle::current(),
+            };
+            let input_available = match connection.object_server().at("/TerrorLink", input).await {
+                Ok(registered) => registered,
+                Err(error) => {
+                    crate::config::append_log(&format!("KWin input service unavailable: {error}"));
+                    false
+                }
+            };
             tokio::time::sleep(Duration::from_millis(800)).await;
             let directory = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
             let path = directory.join(format!("terrorlink-kwin-{}.js", std::process::id()));
             let mut count = 0u64;
-            while let Some(script) = scripts.recv().await {
+            let mut overlay_started = false;
+            while let Some((script, topmost)) = scripts.recv().await {
                 count += 1;
                 let name = format!("terrorlink-{}-{count}", std::process::id());
                 if tokio::fs::write(&path, script).await.is_err() {
                     continue;
                 }
-                let _ = run(&connection, &path, &name).await;
+                let _ = run(&connection, &path, &name, false).await;
+                if topmost && input_available && !overlay_started {
+                    overlay_started = true;
+                    tokio::spawn(keep_loading_overlay(connection.clone()));
+                }
             }
             let _ = tokio::fs::remove_file(&path).await;
         });
+    }
+
+    const EFFECTS: &str = "org.kde.kwin.Effects";
+
+    async fn effect_call(
+        connection: &zbus::Connection,
+        method: &str,
+        name: &str,
+    ) -> zbus::Result<zbus::Message> {
+        connection
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Effects",
+                Some(EFFECTS),
+                method,
+                &(name,),
+            )
+            .await
+    }
+
+    async fn keep_loading_overlay(connection: zbus::Connection) {
+        unload_leftover_effects(&connection).await;
+        let mut logged = false;
+        while let Err(error) = load_overlay(&connection).await {
+            if !logged {
+                crate::config::append_log(&format!("KWin overlay unavailable, retrying: {error}"));
+                logged = true;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+
+    // Only one TerrorLink runs at a time, so any effect loaded before this
+    // process adds its own belongs to a run that crashed or never cleaned up.
+    async fn unload_leftover_effects(connection: &zbus::Connection) {
+        let Ok(reply) = connection
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Effects",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(EFFECTS, "loadedEffects"),
+            )
+            .await
+        else {
+            return;
+        };
+        let body = reply.body();
+        let Ok(value) = body.deserialize::<zbus::zvariant::Value>() else {
+            return;
+        };
+        let names = Vec::<String>::try_from(value).unwrap_or_default();
+        for name in names.iter().filter(|name| name.starts_with("terrorlink_")) {
+            let _ = effect_call(connection, "unloadEffect", name).await;
+        }
+    }
+
+    // KWin discovers scripted effects in the user's data directory. Load a
+    // disabled-by-default package for this process and immediately remove it.
+    async fn load_overlay(connection: &zbus::Connection) -> anyhow::Result<()> {
+        let root = dirs::data_dir()
+            .ok_or_else(|| anyhow::anyhow!("missing data directory"))?
+            .join("kwin/effects");
+        tokio::fs::create_dir_all(&root).await?;
+        let id = format!("terrorlink_{}", uuid::Uuid::new_v4().simple());
+        let package = tempfile::Builder::new()
+            .prefix(&id)
+            .rand_bytes(0)
+            .tempdir_in(root)?;
+        let code = package.path().join("contents/code");
+        tokio::fs::create_dir_all(&code).await?;
+        let metadata = serde_json::json!({
+            "KPackageStructure": "KWin/Effect",
+            "KPlugin": {"Id": id, "Name": "TerrorLink overlay", "EnabledByDefault": false},
+            "X-Plasma-API": "javascript"
+        });
+        tokio::fs::write(package.path().join("metadata.json"), metadata.to_string()).await?;
+        let script = format!(
+            "const targetPid = {};\n{}",
+            std::process::id(),
+            include_str!("kwin_overlay.js")
+        );
+        tokio::fs::write(code.join("main.js"), script).await?;
+        let bus = connection
+            .unique_name()
+            .ok_or_else(|| anyhow::anyhow!("missing bus name"))?;
+        let input = include_str!("kwin_input.qml")
+            .replace("TARGET_PID", &std::process::id().to_string())
+            .replace("BUS_NAME", bus.as_str())
+            .replace("SCRIPT_NAME", &id);
+        let path = package.path().join("input.qml");
+        tokio::fs::write(&path, input).await?;
+        // KWin can take a while to notice a new package, mostly after login.
+        let mut attempts = 0;
+        while !effect_call(connection, "loadEffect", &id)
+            .await?
+            .body()
+            .deserialize::<bool>()?
+        {
+            attempts += 1;
+            if attempts == 30 {
+                anyhow::bail!("KWin declined the overlay effect");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        // Catch input only once the chat is painted above the application.
+        if let Err(error) = run(connection, &path, &id, true).await {
+            unload_leftover_effects(connection).await;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an active KWin session"]
+    async fn kwin_pointer_round_trip() -> anyhow::Result<()> {
+        let connection = zbus::Connection::session().await?;
+        let owner = connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetNameOwner",
+                &("org.kde.KWin",),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        connection
+            .object_server()
+            .at(
+                "/TerrorLink",
+                crate::kwin_input::Input {
+                    owner,
+                    events,
+                    runtime: tokio::runtime::Handle::current(),
+                },
+            )
+            .await?;
+        let name = format!("tl_probe_{}", uuid::Uuid::new_v4().simple());
+        // No real window can match. Send a synthetic event only to this test.
+        let probe = include_str!("kwin_input.qml")
+            .replace("TARGET_PID", "-777")
+            .replace("BUS_NAME", connection.unique_name().unwrap().as_str())
+            .replace("SCRIPT_NAME", &name)
+            .replace(
+                "anchors.fill: parent",
+                r#"anchors.fill: parent
+                Component.onCompleted: {
+                    const frame = Qt.rect(100, 200, 480, 360)
+                    for (const x of [0, 240, 479]) {
+                        for (const y of [0, 180, 359]) {
+                            const edges = edgesAt(x, y, 480, 360)
+                            const r = resizedFrame(frame, edges, 20, 15)
+                            if (r.x !== (x === 0 ? 120 : 100) || r.y !== (y === 0 ? 215 : 200) ||
+                                r.width !== (x === 0 ? 460 : x === 479 ? 500 : 480) ||
+                                r.height !== (y === 0 ? 345 : y === 359 ? 375 : 360)) return
+                        }
+                    }
+                    const min = resizedFrame(frame, edgesAt(1, 1, 480, 360), 999, 999)
+                    if (min.x !== 160 || min.y !== 240 || min.width !== 420 || min.height !== 320) return
+                    serial = 6
+                    deliver("down", 25, 35, Qt.LeftButton, 0, 0)
+                }"#,
+            )
+            .replace(
+                "area.confirmDrag(result[0], area.pressedButtons)",
+                r#"{
+                    if (!result[0]) {
+                        if (area.serial === 6) {
+                            area.deliver("up", 25, 35, Qt.LeftButton, 0, 0)
+                            area.serial = 7
+                            area.deliver("down", 10, 15, Qt.LeftButton, 0, 0)
+                        }
+                        return
+                    }
+                    area.confirmDrag(result[0], Qt.LeftButton)
+                    if (!area.dragging) return
+                    const target = { x: 0, y: 0, width: 480, height: 360 }
+                    area.grabOffset = Qt.point(10, 15)
+                    area.latest = Qt.point(130, 90)
+                    area.moveTarget(target)
+                    area.stopDrag()
+                    area.confirmDrag(result[0], Qt.LeftButton)
+                    if (!area.dragging)
+                        area.deliver("up", target.frameGeometry.x, target.frameGeometry.y, Qt.LeftButton, 0, 0)
+                }"#,
+            );
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("probe.qml");
+        tokio::fs::write(&path, probe).await?;
+        run(&connection, &path, &name, true).await?;
+        let events = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut click = rx.recv().await?;
+            click.drag_reply.take()?.send(false).ok()?;
+            let release = rx.recv().await?;
+            assert!(matches!((click.input, release.input),
+                (gpui::PlatformInput::MouseDown(down), gpui::PlatformInput::MouseUp(up))
+                if down.position == gpui::point(gpui::px(25.), gpui::px(35.))
+                && up.position == down.position));
+            let mut down = rx.recv().await?;
+            down.drag_reply.take()?.send(true).ok()?;
+            Some((down.input, rx.recv().await?.input))
+        })
+        .await;
+        connection
+            .call_method(
+                Some("org.kde.KWin"),
+                "/Scripting",
+                Some("org.kde.kwin.Scripting"),
+                "unloadScript",
+                &(name.as_str(),),
+            )
+            .await?;
+        assert!(
+            matches!(events?, Some((gpui::PlatformInput::MouseDown(down), gpui::PlatformInput::MouseUp(up)))
+            if down.position == gpui::point(gpui::px(10.), gpui::px(15.))
+            && up.position == gpui::point(gpui::px(120.), gpui::px(75.)))
+        );
+        Ok(())
     }
 
     async fn run(
         connection: &zbus::Connection,
         path: &std::path::Path,
         name: &str,
+        declarative: bool,
     ) -> zbus::Result<()> {
         let path = path.to_string_lossy();
         let id: i32 = connection
@@ -1367,14 +1622,18 @@ mod kwin {
                 Some("org.kde.KWin"),
                 "/Scripting",
                 Some("org.kde.kwin.Scripting"),
-                "loadScript",
+                if declarative {
+                    "loadDeclarativeScript"
+                } else {
+                    "loadScript"
+                },
                 &(path.as_ref(), name),
             )
             .await?
             .body()
             .deserialize()?;
         if id >= 0 {
-            let _ = connection
+            let result = connection
                 .call_method(
                     Some("org.kde.KWin"),
                     format!("/Scripting/Script{id}").as_str(),
@@ -1383,6 +1642,11 @@ mod kwin {
                     &(),
                 )
                 .await;
+            if declarative && result.is_ok() {
+                // The input script unloads itself when the chat window closes.
+                return Ok(());
+            }
+            result?;
         }
         connection
             .call_method(
@@ -1417,16 +1681,17 @@ pub fn copy_to_system_clipboard(runtime: &tokio::runtime::Runtime, text: &str) {
             }
             .await;
             if klipper.is_err() {
-                use tokio::io::AsyncWriteExt;
-                if let Ok(mut child) = tokio::process::Command::new("wl-copy")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(text.as_bytes()).await;
+                use wl_clipboard_rs::copy::{MimeType, Options, Source};
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(error) =
+                        Options::new().copy(Source::Bytes(text.into_bytes().into()), MimeType::Text)
+                    {
+                        crate::config::append_log(&format!(
+                            "Wayland clipboard copy failed: {error}"
+                        ));
                     }
-                    let _ = child.wait().await;
-                }
+                })
+                .await;
             }
         });
     }
@@ -1434,11 +1699,18 @@ pub fn copy_to_system_clipboard(runtime: &tokio::runtime::Runtime, text: &str) {
     let _ = (runtime, text);
 }
 
-pub fn init_window_manager(runtime: &tokio::runtime::Runtime) {
-    #[cfg(target_os = "linux")]
-    kwin::init(runtime);
-    #[cfg(not(target_os = "linux"))]
-    let _ = runtime;
+#[cfg(target_os = "linux")]
+pub fn init_window_manager(
+    runtime: &tokio::runtime::Runtime,
+) -> tokio::sync::mpsc::UnboundedReceiver<crate::kwin_input::Event> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    kwin::init(runtime, tx);
+    rx
+}
+
+#[cfg(target_os = "linux")]
+pub fn focus_window_for_typing() {
+    kwin::window("if (!w.minimized) workspace.activeWindow = w;", false);
 }
 
 pub fn activate_window(window: &mut gpui::Window) {
@@ -1449,20 +1721,59 @@ pub fn activate_window(window: &mut gpui::Window) {
     window.activate_window();
 }
 
+#[cfg(target_os = "linux")]
+fn x11_topmost(raw: isize, on: bool) -> anyhow::Result<()> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        ClientMessageEvent, ConfigureWindowAux, ConnectionExt, EventMask, StackMode,
+    };
+    if raw == 0 {
+        return Ok(());
+    }
+    let window = raw as u32;
+    let (conn, _) = x11rb::connect(None)?;
+    let root = conn.get_geometry(window)?.reply()?.root;
+    let state = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+    let above = conn
+        .intern_atom(false, b"_NET_WM_STATE_ABOVE")?
+        .reply()?
+        .atom;
+    let event = ClientMessageEvent::new(32, window, state, [u32::from(on), above, 0, 1, 0]);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )?;
+    if on {
+        conn.configure_window(
+            window,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        )?;
+    }
+    conn.flush()?;
+    Ok(())
+}
+
 #[cfg(not(windows))]
 pub fn show_window(_raw: isize, activate: bool, topmost: bool) {
     #[cfg(target_os = "linux")]
+    let _ = x11_topmost(_raw, topmost);
+    #[cfg(target_os = "linux")]
     kwin::window(&format!(
-        "w.skipTaskbar = false; w.skipSwitcher = false; w.minimized = false; w.keepAbove = {topmost};{}",
+        "w.skipTaskbar = false; w.skipSwitcher = false; w.minimized = false; w.keepAbove = {topmost}; if (w.keepAbove && workspace.raiseWindow) workspace.raiseWindow(w);{}",
         if activate { " workspace.activeWindow = w;" } else { "" }
-    ));
+    ), topmost);
     #[cfg(not(target_os = "linux"))]
     let _ = (activate, topmost);
 }
 #[cfg(not(windows))]
 pub fn set_topmost(_raw: isize, topmost: bool, _no_activate: bool) {
     #[cfg(target_os = "linux")]
-    kwin::window(&format!("w.keepAbove = {topmost};"));
+    {
+        let _ = x11_topmost(_raw, topmost);
+        kwin::window(&format!("w.keepAbove = {topmost}; if (w.keepAbove && !w.minimized && workspace.raiseWindow) workspace.raiseWindow(w);"), topmost);
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = topmost;
 }
@@ -1485,6 +1796,8 @@ pub fn is_foreground(_raw: isize, window: &gpui::Window) -> bool {
 pub enum ClipboardAttachment {
     Files(Vec<std::path::PathBuf>),
     Png(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Image(String, Vec<u8>),
 }
 
 #[cfg(windows)]
@@ -1567,11 +1880,11 @@ pub use clipboard::{
     has_attachment as clipboard_has_attachment, read_attachment as read_clipboard_attachment,
 };
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn clipboard_has_attachment() -> bool {
     false
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn read_clipboard_attachment() -> Option<ClipboardAttachment> {
     None
 }

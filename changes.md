@@ -1,10 +1,10 @@
-2.3.0
-> *📝 This app is exclusive to windows.*
-- Added Linux Support (terrorlink.appimage).
-  - KDE Plasma Quirk: Must accept global hook input permission to use keybinds.
-> *📝 Builds leave too many artifacts. It drains over 20GB of storage?!?* 
-- CI artifacts are kept for 1 day and use maximum compression.
-- Tray-icon's default features are off.
-- Release builds drop debug info and incremental files. Dev builds keep only line tables for this app and no dependency debug information.
-===
-This app will be cross-platform in order to promote inclusivity and the migration to Linux. Not much else in this update due to a lot of time dedication going into Linux support.
+2.3.1
+> *📝 Linux's initial TerrorLink release has had a lot of bugs*
+- Fixed pasting attachments from Clipboard not working.
+- Fixed Terrorlink Windows not sitting ontop of Fullscreen apps.
+- Fixed desktop panel not staying hidden during Fullscreen overlays.
+- Clicking and scrolling inside TerrorLink will now work when overlaying on a fullscreen app, without focus.
+- Dragging TerrorLink now works when overlaying a fullscreen app.
+- Resizing TerrorLink now works when overlaying a fullscreen app.
+- On KDE Wayland, use the Focus TerrorLink shortcut if a full-screen game locks the pointer. TerrorLink takes focus so its controls can receive input.
+- Fixed various issues when using Terrorlink as an overlay on Flatpak apps.

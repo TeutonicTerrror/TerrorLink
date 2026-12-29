@@ -4,6 +4,10 @@ mod app;
 mod client;
 mod config;
 mod events;
+#[cfg(target_os = "linux")]
+mod kwin_input;
+#[cfg(target_os = "linux")]
+mod linux_clipboard;
 mod platform;
 mod protocol;
 mod server;

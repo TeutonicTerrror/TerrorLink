@@ -27,6 +27,8 @@ jobs:
     needs: versions
     uses: ./.github/workflows/build.yml
     with:
+      checks: false
+      fast: false
       retention-days: 1
 
   release:

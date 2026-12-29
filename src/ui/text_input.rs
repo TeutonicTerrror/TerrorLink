@@ -475,7 +475,17 @@ impl TextInput {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+        // Let the KWin input window release its grab before transferring focus.
+        // A cancellation is delivered outside the window at (-1, -1).
+        #[cfg(target_os = "linux")]
+        if self.is_selecting
+            && crate::kwin_input::forwarding_pointer()
+            && _event.position.x >= px(0.)
+            && _event.position.y >= px(0.)
+        {
+            crate::platform::focus_window_for_typing();
+        }
         self.is_selecting = false;
     }
 
@@ -486,18 +496,27 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if self.attach_paste && crate::platform::clipboard_has_attachment() {
+        // Linux checks the offered MIME types off the UI thread in the composer.
+        #[cfg(target_os = "linux")]
+        let delegate = self.attach_paste;
+        #[cfg(not(target_os = "linux"))]
+        let delegate = self.attach_paste && crate::platform::clipboard_has_attachment();
+        if delegate {
             cx.propagate();
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = if self.multiline {
-                text.replace("\r\n", "\n").replace('\r', "\n")
-            } else {
-                text.replace("\r\n", " ").replace(['\n', '\r'], " ")
-            };
-            self.replace_text_in_range(None, &text, window, cx);
+            self.paste_text(&text, window, cx);
         }
+    }
+
+    pub fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = if self.multiline {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.replace("\r\n", " ").replace(['\n', '\r'], " ")
+        };
+        self.replace_text_in_range(None, &text, window, cx);
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {

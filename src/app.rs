@@ -95,8 +95,12 @@ const HOTKEY_LABELS: [(&str, &str); 6] = [
         "A bare key is ignored while you type in a text box",
     ),
     (
-        "Focus chat input",
-        "Opens the overlay instead when overlay mode is on",
+        "Focus TerrorLink",
+        if cfg!(target_os = "linux") {
+            "Use when a full-screen app captures the pointer. Press again from an empty typing overlay to focus TerrorLink."
+        } else {
+            "Opens the overlay instead when overlay mode is on"
+        },
     ),
     ("Host panel", ""),
     ("Settings", ""),
@@ -125,6 +129,7 @@ pub struct TerrorLinkApp {
     tunnel_stop: Option<UnboundedSender<()>>,
     hosting: bool,
     invite: String,
+    copy_invite_when_ready: bool,
     host_status: String,
     host_error: Option<String>,
     logs: Vec<String>,
@@ -184,7 +189,8 @@ impl TerrorLinkApp {
         } else {
             None
         };
-        platform::init_window_manager(&runtime);
+        #[cfg(target_os = "linux")]
+        let mut pointer_events = platform::init_window_manager(&runtime);
         let (tray_tx, tray_rx) = mpsc::unbounded_channel();
         platform::listen_for_second_launch(&runtime, tray_tx.clone());
         let tray =
@@ -290,6 +296,15 @@ impl TerrorLinkApp {
             Self::listen(window, cx, tray_rx, Self::on_tray),
         ];
 
+        #[cfg(target_os = "linux")]
+        tasks.push(cx.spawn_in(window, async move |_, cx| {
+            while let Some(event) = pointer_events.recv().await {
+                if cx.update(|window, cx| event.dispatch(window, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+
         let overlay = OverlayState {
             enabled: config.true_overlay,
             ..Default::default()
@@ -305,6 +320,10 @@ impl TerrorLinkApp {
                     let foreground = platform::is_foreground(hwnd, window);
                     if foreground != was_foreground {
                         if !foreground {
+                            #[cfg(target_os = "linux")]
+                            if app.visible && (app.config.always_on_top || app.overlay.active) {
+                                platform::set_topmost(hwnd, true, true);
+                            }
                             window.focus(&app.focus);
                         } else if app.visible {
                             app.set_unread(0);
@@ -368,6 +387,7 @@ impl TerrorLinkApp {
             tunnel_stop: None,
             hosting: false,
             invite: String::new(),
+            copy_invite_when_ready: false,
             host_status: "Idle".into(),
             host_error: None,
             logs: Vec::new(),
@@ -847,7 +867,11 @@ impl TerrorLinkApp {
                 self.host_error = None;
                 self.download = None;
                 self.push_log(format!("[host] invite ready: {url}"));
-                self.push_toast("Invite link ready", cx);
+                if std::mem::take(&mut self.copy_invite_when_ready) {
+                    self.copy_text(&url, cx);
+                } else {
+                    self.push_toast("Invite link ready", cx);
+                }
             }
             HostEvent::Cloudflared { version, path } => {
                 self.cloudflared = Some(version.clone());
@@ -903,18 +927,10 @@ impl TerrorLinkApp {
 
     fn on_portal_hotkey(&mut self, hotkey: Hotkey, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.visible && platform::is_foreground(self.hwnd, window);
-        if hotkey == Hotkey::Focus && focused && self.status.connected() {
-            window.focus(&self.inputs.composer.focus_handle(cx));
-            return;
-        }
         self.run_hotkey(hotkey, focused, window, cx);
     }
 
     fn on_key(&mut self, vk: u32, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.enabled && self.overlay.active {
-            self.overlay_key(vk, window, cx);
-            return;
-        }
         let (ctrl, shift, alt) = (
             self.key_state.ctrl,
             self.key_state.shift,
@@ -924,6 +940,24 @@ impl TerrorLinkApp {
             (!focused || binding_has_modifier(binding))
                 && binding_matches(binding, vk, ctrl, shift, alt)
         };
+
+        if self.overlay.enabled && self.overlay.active {
+            #[cfg(target_os = "linux")]
+            if fires(&self.config.focus_key) {
+                // A second press requests real focus when the game owns the pointer.
+                // Keep an unmodified focus key available for typing in the strip.
+                if binding_has_modifier(&self.config.focus_key) || self.overlay.buffer.is_empty() {
+                    self.focus_chat(window, cx);
+                    return;
+                }
+            }
+            if fires(&self.config.copy_invite_key) {
+                self.run_hotkey(Hotkey::CopyInvite, focused, window, cx);
+            } else {
+                self.overlay_key(vk, window, cx);
+            }
+            return;
+        }
 
         let typing = focused && window.focused(cx).is_some_and(|f| f != self.focus);
         let toggle = &self.config.toggle_key;
@@ -935,7 +969,11 @@ impl TerrorLinkApp {
         }
         if !typing && binding_matches(&self.config.focus_key, vk, ctrl, shift, alt) {
             if focused {
-                self.pending_focus = self.status.connected().then_some(vk);
+                if self.status.connected() {
+                    self.pending_focus = Some(vk);
+                } else {
+                    self.run_hotkey(Hotkey::Focus, focused, window, cx);
+                }
             } else {
                 self.run_hotkey(Hotkey::Focus, focused, window, cx);
             }
@@ -984,21 +1022,22 @@ impl TerrorLinkApp {
         match hotkey {
             Hotkey::Toggle => self.toggle_window(window, cx),
             Hotkey::Focus => {
-                if !self.status.connected() {
+                #[cfg(target_os = "linux")]
+                if self.overlay.active {
+                    self.focus_chat(window, cx);
                     return;
                 }
+                let connected = self.status.connected();
                 let shown = self.visible
                     && platform::window_visible(self.hwnd)
                     && !platform::is_minimized(self.hwnd);
                 if !shown && !self.config.focus_when_hidden {
                     return;
                 }
-                if self.overlay.enabled && self.key_hook.is_some() {
+                if connected && !focused && self.overlay.enabled && self.key_hook.is_some() {
                     self.activate_overlay(cx);
                 } else {
-                    self.set_page(Page::Chat, cx);
-                    self.show(window, cx);
-                    window.focus(&self.inputs.composer.focus_handle(cx));
+                    self.focus_chat(window, cx);
                 }
             }
             Hotkey::HostPanel => {
@@ -1019,7 +1058,10 @@ impl TerrorLinkApp {
             }
             Hotkey::CopyInvite => {
                 let invite = self.invite.clone();
-                if invite.is_empty() {
+                if invite.is_empty() && self.hosting {
+                    self.copy_invite_when_ready = true;
+                    self.push_toast("The invite will copy when it’s ready", cx);
+                } else if invite.is_empty() {
                     self.push_toast("No invite link yet. Start hosting first.", cx);
                 } else {
                     self.copy_text(&invite, cx);
@@ -1034,6 +1076,26 @@ impl TerrorLinkApp {
                     self.push_toast("Hosting started", cx);
                 }
             }
+        }
+    }
+
+    fn focus_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.overlay.active {
+            self.deactivate_overlay(window, cx);
+        }
+        if !self.visible || !platform::is_foreground(self.hwnd, window) {
+            self.show(window, cx);
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.set_page(Page::Chat, cx);
+        if self.page == Page::Chat {
+            let input = if self.status.connected() {
+                &self.inputs.composer
+            } else {
+                &self.inputs.invite
+            };
+            window.focus(&input.focus_handle(cx));
         }
     }
 
@@ -1149,6 +1211,7 @@ impl TerrorLinkApp {
         self.hosting = true;
         self.host_error = None;
         self.invite.clear();
+        self.copy_invite_when_ready = false;
         self.host_users.clear();
         self.logs.clear();
         self.download = None;
@@ -1189,6 +1252,7 @@ impl TerrorLinkApp {
         }
         self.hosting = false;
         self.invite.clear();
+        self.copy_invite_when_ready = false;
         self.host_users.clear();
         self.download = None;
         self.host_status = "Stopped".into();
@@ -1392,8 +1456,62 @@ impl TerrorLinkApp {
         self.attach_bytes(name, bytes, cx);
     }
 
-    fn paste_attachment(&mut self, cx: &mut Context<Self>) {
-        match platform::read_clipboard_attachment() {
+    fn paste_attachment(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "linux"))]
+        self.apply_paste(platform::read_clipboard_attachment(), cx);
+        #[cfg(target_os = "linux")]
+        {
+            let read = self.runtime.spawn_blocking(crate::linux_clipboard::read);
+            cx.spawn_in(_window, async move |this, cx| {
+                let attachment = read.await.ok().flatten();
+                this.update_in(cx, |app, window, cx| {
+                    if attachment.is_none() {
+                        if let Some(item) = cx.read_from_clipboard() {
+                            for entry in item.entries() {
+                                if let gpui::ClipboardEntry::Image(image) = entry {
+                                    app.apply_paste(
+                                        crate::linux_clipboard::decode(
+                                            image.format.mime_type(),
+                                            image.bytes.clone(),
+                                        ),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                            }
+                            if let Some(text) = item.text() {
+                                app.inputs
+                                    .composer
+                                    .update(cx, |input, cx| input.paste_text(&text, window, cx));
+                                return;
+                            }
+                        }
+                    }
+                    app.apply_paste(attachment, cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn apply_paste(
+        &mut self,
+        attachment: Option<platform::ClipboardAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        match attachment {
+            #[cfg(target_os = "linux")]
+            Some(platform::ClipboardAttachment::Image(ext, bytes)) => {
+                self.attach_bytes(
+                    format!(
+                        "pasted-{}.{ext}",
+                        chrono::Local::now().format("%Y%m%d-%H%M%S")
+                    ),
+                    bytes,
+                    cx,
+                );
+            }
             Some(platform::ClipboardAttachment::Files(paths)) => {
                 if let Some(path) = paths.into_iter().next() {
                     self.attach_path(path, cx);
@@ -1689,7 +1807,7 @@ impl TerrorLinkApp {
             .key_context("TerrorLink")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::close_modal))
-            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_attachment(cx)))
+            .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste_attachment(window, cx)))
             .on_action(
                 cx.listener(|this, _: &crate::ui::text_input::Escape, window, cx| {
                     this.close_modal(&CloseModal, window, cx)
